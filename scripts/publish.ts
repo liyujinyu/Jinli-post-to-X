@@ -726,12 +726,12 @@ export function blocksToHtml(blocks: Block[]): string {
   return parts.join('');
 }
 
-/** 按 H1 分块(标题跟随其后的小节),控制单次粘贴体积。 */
-function chunkBlocks(blocks: Block[]): Block[][] {
+/** Bound long clipboard pastes while keeping list runs intact. */
+export function chunkBlocks(blocks: Block[], maxBlocks = 100): Block[][] {
   const chunks: Block[][] = [];
   let cur: Block[] = [];
   for (const b of blocks) {
-    if (b.kind === 'heading' && cur.length) {
+    if (cur.length >= maxBlocks && b.kind !== 'listitem') {
       chunks.push(cur);
       cur = [b];
     } else {
@@ -740,6 +740,34 @@ function chunkBlocks(blocks: Block[]): Block[][] {
   }
   if (cur.length) chunks.push(cur);
   return chunks;
+}
+
+async function startFreshChunkBlock(client: CdpClient, composer: string): Promise<void> {
+  const countExpr = `document.querySelectorAll(${JSON.stringify(composer + ' [data-block="true"]')}).length`;
+  const before = await client.eval<number>(countExpr);
+  const positioned = await client.eval<boolean>(`(() => {
+    const c = document.querySelector(${JSON.stringify(composer)});
+    const blocks = c && c.querySelectorAll('[data-block="true"]');
+    const last = blocks && blocks[blocks.length - 1];
+    const ce = last && last.closest('[contenteditable="true"]');
+    if (!ce) return false;
+    ce.focus();
+    const walker = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+    let text = null, next;
+    while ((next = walker.nextNode())) text = next;
+    const range = document.createRange();
+    if (text) range.setStart(text, text.textContent.length);
+    else range.selectNodeContents(last);
+    range.collapse(false);
+    const selection = window.getSelection();
+    selection.removeAllRanges(); selection.addRange(range);
+    return true;
+  })()`);
+  if (!positioned) throw new Error('chunk boundary: could not position caret');
+  await client.pressKey(13, 'Enter', 'Enter');
+  await sleep(300);
+  const after = await client.eval<number>(countExpr);
+  if (after !== before + 1) throw new Error(`chunk boundary: Enter did not open a new block (${before} → ${after})`);
 }
 
 async function pasteArticleHtml(
@@ -751,9 +779,10 @@ async function pasteArticleHtml(
   draftId: string | null,
 ): Promise<void> {
   const chunks = chunkBlocks(blocks);
-  // 整篇单次粘贴优先；分块粘贴可能把块首标题并入上一段。
+  // Small articles keep the proven single-paste path. Large bodies use
+  // checkpoints because a 1262-block single paste did not survive reopening.
   const whole = blocksToHtml(blocks);
-  if (whole.length < 200_000) {
+  if (blocks.length <= 500 && whole.length < 200_000) {
     chunks.length = 0;
     chunks.push(blocks.slice());
     console.log(`\n=== pasteArticleHtml (single paste, ${whole.length} chars html) ===`);
@@ -770,6 +799,7 @@ async function pasteArticleHtml(
     client.eval<number>(
       `document.querySelectorAll('[data-testid="composer"] [data-block="true"]').length`,
     );
+  const firstToken = blocks.find(b => b.kind === 'code' || b.kind === 'image' || b.kind === 'hr')?.token ?? null;
 
   for (let i = 0; i < chunks.length; i++) {
     await ensureDraftId(client, draftId);
@@ -783,6 +813,7 @@ async function pasteArticleHtml(
       )
       .join('\n');
 
+    if (i > 0) await startFreshChunkBlock(client, selectors.composer);
     const before = await countBlocks();
 
     // 主路径: 页面内合成 paste 事件——已验证 DraftJS 完整转换 H1/H2/OL/UL/Q/
@@ -846,10 +877,33 @@ async function pasteArticleHtml(
       after = await countBlocks();
     }
 
-    if (after <= before) {
+    const expected = before + chunk.length - 1;
+    if (chunks.length > 1 && after !== expected) {
+      throw new Error(`pasteArticleHtml: chunk ${i + 1} 块数不符 (${before} → ${after}, expected ${expected})`);
+    }
+    if (chunks.length === 1 && after <= before) {
       throw new Error(`pasteArticleHtml: chunk ${i + 1} 粘贴后块数未增长 (${before} → ${after})`);
     }
     console.log(`  chunk ${i + 1}/${chunks.length} → blocks ${before} → ${after}`);
+    if (chunks.length > 1) {
+      if (!draftId) throw new Error('body checkpoint: draft ID missing');
+      const lastToken = [...chunk].reverse().find(b => b.kind === 'code' || b.kind === 'image' || b.kind === 'hr')?.token ?? null;
+      const expr = checkpointSnapshotExpr(selectors.composer, lastToken);
+      const beforeSave = await client.eval<CheckpointSnapshot | null>(expr);
+      assertCheckpointPreserved(beforeSave, beforeSave, lastToken);
+      await sleep(10000);
+      await reopenDraftFromList(client, draftId, selectors.composer, beforeSave!.blockCount);
+      const afterSave = await client.eval<CheckpointSnapshot | null>(expr);
+      assertCheckpointPreserved(beforeSave, afterSave, lastToken);
+      if (firstToken) {
+        const anchorPresent = await client.eval<boolean>(`(() => {
+          const c = document.querySelector(${JSON.stringify(selectors.composer)});
+          return !!c && (c.innerText || '').includes(${JSON.stringify(firstToken)});
+        })()`);
+        if (!anchorPresent) throw new Error(`body checkpoint lost the beginning of the article after chunk ${i + 1}`);
+      }
+      console.log(`  ✓ chunk ${i + 1} persisted (${afterSave!.blockCount} blocks)`);
+    }
   }
   await snapshot(client, selectors, 'pasteArticleHtml:after');
 }
@@ -2166,6 +2220,18 @@ async function main() {
       console.log(`[audit]   bun ${relPath('audit.ts')} ${args.mdPath} <draftUrlFragment>`);
     }
     assertAuditPassed(auditPass, await client.eval<string>('location.href'));
+
+    // In-session DOM success is not proof of a saved draft. Reopen the exact
+    // draft via X's list, then repeat the full audit before reporting ready.
+    if (!draftId) throw new Error('final save audit: draft ID missing');
+    const beforeFinal = await client.eval<CheckpointSnapshot | null>(checkpointSnapshotExpr(selectors.composer, null));
+    assertCheckpointPreserved(beforeFinal, beforeFinal, null);
+    console.log('\n=== saved-draft audit (reopen from Articles list) ===');
+    await sleep(10000);
+    await reopenDraftFromList(client, draftId, selectors.composer, beforeFinal!.blockCount);
+    const savedReport = await auditDraft(client, article, selectors.composer);
+    printReport(savedReport);
+    assertAuditPassed(savedReport.pass, await client.eval<string>('location.href'));
 
     await snapshot(client, selectors, 'draft-ready');
     // Save a screenshot next to the markdown so positions can be eyeballed.
