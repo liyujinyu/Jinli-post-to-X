@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs, reopenDraftFromList, selectTokenExpr } from './publish';
+import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, chunkBlocks, convertTablesToText, parseArgs, reopenDraftFromList, selectTokenExpr } from './publish';
 import type { Block } from './markdown';
 
 describe('rich HTML assembly regressions', () => {
@@ -61,6 +61,12 @@ describe('audit gate', () => {
 });
 
 describe('long article save checkpoint', () => {
+  test('splits large bodies without breaking a contiguous list', () => {
+    const p = (text: string): Block => ({ kind: 'paragraph', text, runs: [{ text }] });
+    const li = (text: string): Block => ({ kind: 'listitem', ordered: false, text, runs: [{ text }], token: `XAP-${text}` });
+    const chunks = chunkBlocks([p('a'), li('1'), li('2'), p('b'), p('c')], 2);
+    expect(chunks.map(c => c.length)).toEqual([3, 2]);
+  });
   test('focuses the editor before selecting the exact token', () => {
     const expr = selectTokenExpr('XAP-CODE-1-PLACEHOLDER', {
       composer: '[data-testid="composer"]', contentRoot: '[data-contents="true"]', contentEditable: '[contenteditable="true"]',
