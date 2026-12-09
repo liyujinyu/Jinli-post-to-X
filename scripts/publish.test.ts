@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs } from './publish';
+import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs, reopenDraftFromList } from './publish';
 import type { Block } from './markdown';
 
 describe('rich HTML assembly regressions', () => {
@@ -61,6 +61,21 @@ describe('audit gate', () => {
 });
 
 describe('long article save checkpoint', () => {
+  test('reopens the exact draft through the list instead of reloading its edit URL', async () => {
+    const calls: string[] = [];
+    const fake = {
+      send: async (method: string, args: {url:string}) => { calls.push(`${method}:${args.url}`); },
+      waitFor: async (expr: string) => { calls.push(`wait:${expr}`); return true; },
+      eval: async (expr: string) => expr.includes('getBoundingClientRect') ? {x: 12, y: 34} : '123',
+      bringToFront: async () => { calls.push('front'); },
+      clickAt: async (x: number, y: number) => { calls.push(`click:${x},${y}`); },
+    };
+    await reopenDraftFromList(fake as any, '123', '[data-testid="composer"]', 100);
+    expect(calls).toContain('Page.navigate:https://x.com/compose/articles');
+    expect(calls).toContain('click:12,34');
+    expect(calls.some(x => x.startsWith('Page.reload'))).toBe(false);
+    expect(calls.some(x => x.includes('/compose/articles/edit/123') && x.includes('data-block'))).toBe(true);
+  });
   test('queries inside the composer and returns numeric block and native card counts', () => {
     const blocks = [
       { innerText: 'remaining token', querySelector: () => null },
