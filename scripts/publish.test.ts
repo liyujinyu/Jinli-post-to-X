@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertAuditPassed, blocksToHtml, convertTablesToText, parseArgs } from './publish';
+import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs } from './publish';
 import type { Block } from './markdown';
 
 describe('rich HTML assembly regressions', () => {
@@ -57,5 +57,28 @@ describe('audit gate', () => {
       'Draft audit failed',
     );
     expect(() => assertAuditPassed(true, 'https://x.com/compose/articles/edit/123')).not.toThrow();
+  });
+});
+
+describe('long article save checkpoint', () => {
+  test('queries inside the composer and returns numeric block and native card counts', () => {
+    const blocks = [
+      { innerText: 'remaining token', querySelector: () => null },
+      { innerText: '', querySelector: (selector: string) => selector === 'button[aria-label="编辑块"]' ? {} : null },
+    ];
+    const document = { querySelector: (selector: string) => selector === '[data-testid="composer"]'
+      ? { querySelectorAll: (selector: string) => selector === '[data-block="true"]' ? blocks : [] }
+      : null };
+    const result = new Function('document', `return ${checkpointSnapshotExpr('[data-testid="composer"]', 'remaining token')}`)(document);
+    expect(result).toEqual({ blockCount: 2, cardCount: 1, pendingTokenPresent: true });
+  });
+
+  test('rejects missing body or invalid counts after reload', () => {
+    const before = { blockCount: 1262, cardCount: 3, pendingTokenPresent: true };
+    expect(() => assertCheckpointPreserved(before, { blockCount: 1, cardCount: 0, pendingTokenPresent: false }, 'next'))
+      .toThrow('checkpoint lost');
+    expect(() => assertCheckpointPreserved(before, undefined, 'next')).toThrow('checkpoint unreadable');
+    expect(() => assertCheckpointPreserved(before, { blockCount: 1262, cardCount: 3, pendingTokenPresent: true }, 'next'))
+      .not.toThrow();
   });
 });

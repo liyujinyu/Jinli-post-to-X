@@ -691,12 +691,12 @@ export function blocksToHtml(blocks: Block[]): string {
   return parts.join('');
 }
 
-/** 按 H1 分块(标题跟随其后的小节),控制单次粘贴体积。 */
-function chunkBlocks(blocks: Block[]): Block[][] {
+/** Keep long pastes below the editor's autosave-safe block count. */
+export function chunkBlocks(blocks: Block[], maxBlocks = 100): Block[][] {
   const chunks: Block[][] = [];
   let cur: Block[] = [];
   for (const b of blocks) {
-    if (b.kind === 'heading' && cur.length) {
+    if (cur.length >= maxBlocks && b.kind !== 'listitem') {
       chunks.push(cur);
       cur = [b];
     } else {
@@ -716,10 +716,10 @@ async function pasteArticleHtml(
   draftId: string | null,
 ): Promise<void> {
   const chunks = chunkBlocks(blocks);
-  // 整篇单次粘贴优先: 分块粘贴时,以 <h1> 开头的块首元素会被并进前一块段落,
-  // 标题整体丢失(2026-11-05 V4 事故)。空编辑器 + 单次粘贴是迷你验证过的场景。
+  // Small articles use one paste. Long articles must be saved in batches:
+  // a 1262-block WorkBuddy paste appeared in DOM but vanished after reload.
   const whole = blocksToHtml(blocks);
-  if (whole.length < 200_000) {
+  if (blocks.length <= 500 && whole.length < 200_000) {
     chunks.length = 0;
     chunks.push(blocks.slice());
     console.log(`\n=== pasteArticleHtml (single paste, ${whole.length} chars html) ===`);
@@ -749,6 +749,11 @@ async function pasteArticleHtml(
       )
       .join('\n');
 
+    if (i > 0) {
+      await focusComposerEnd(client, selectors);
+      await client.pressKey(13, 'Enter', 'Enter');
+      await sleep(250);
+    }
     const before = await countBlocks();
 
     // 主路径: 页面内合成 paste 事件——已验证 DraftJS 完整转换 H1/H2/OL/UL/Q/
@@ -816,8 +821,72 @@ async function pasteArticleHtml(
       throw new Error(`pasteArticleHtml: chunk ${i + 1} 粘贴后块数未增长 (${before} → ${after})`);
     }
     console.log(`  chunk ${i + 1}/${chunks.length} → blocks ${before} → ${after}`);
+    if (chunks.length > 1) {
+      const lastToken = [...chunk].reverse().find(b => 'token' in b)?.token ?? null;
+      const expr = checkpointSnapshotExpr(selectors.composer, lastToken);
+      const checkpointBefore = await client.eval<CheckpointSnapshot | null>(expr);
+      await sleep(10000);
+      await client.send('Page.reload', { ignoreCache: false });
+      const mounted = await client.waitFor(`!!document.querySelector(${JSON.stringify(selectors.composer)})`, 60_000).catch(() => false);
+      if (!mounted) throw new Error(`chunk ${i + 1} reload failed: composer did not remount`);
+      await ensureDraftId(client, draftId);
+      const checkpointAfter = await client.eval<CheckpointSnapshot | null>(expr);
+      assertCheckpointPreserved(checkpointBefore, checkpointAfter, lastToken);
+      console.log(`  ✓ chunk ${i + 1} persisted (${checkpointAfter!.blockCount} blocks)`);
+    }
   }
   await snapshot(client, selectors, 'pasteArticleHtml:after');
+  // A large paste can look complete in DraftJS while X has not persisted it.
+  // Verify the body survives a real reload before adding cards or images.
+  if (blocks.length > 0) {
+    const pendingToken = blocks.find(b => b.kind === 'code')?.token ?? null;
+    const expr = checkpointSnapshotExpr(selectors.composer, pendingToken);
+    const before = await client.eval<CheckpointSnapshot | null>(expr);
+    console.log(`  · large-body checkpoint: waiting for autosave (${before?.blockCount ?? 'unreadable'} blocks)…`);
+    await sleep(15000);
+    await client.send('Page.reload', { ignoreCache: false });
+    const mounted = await client.waitFor(`!!document.querySelector(${JSON.stringify(selectors.composer)})`, 60_000).catch(() => false);
+    if (!mounted) throw new Error('large-body checkpoint reload failed: composer did not remount');
+    await ensureDraftId(client, draftId);
+    const after = await client.eval<CheckpointSnapshot | null>(expr);
+    assertCheckpointPreserved(before, after, pendingToken);
+    console.log(`  ✓ large-body checkpoint preserved ${after!.blockCount} blocks`);
+  }
+}
+
+type CheckpointSnapshot = {
+  blockCount: number;
+  cardCount: number;
+  pendingTokenPresent: boolean;
+};
+
+export function checkpointSnapshotExpr(composer: string, pendingToken: string | null): string {
+  return `(() => {
+    const c = document.querySelector(${JSON.stringify(composer)});
+    if (!c) return null;
+    const blocks = [...c.querySelectorAll('[data-block="true"]')];
+    return {
+      blockCount: blocks.length,
+      cardCount: blocks.filter(b => !!b.querySelector('button[aria-label="编辑块"]')).length,
+      pendingTokenPresent: ${pendingToken === null ? 'true' : `blocks.some(b => (b.innerText || '').includes(${JSON.stringify(pendingToken)}))`},
+    };
+  })()`;
+}
+
+export function assertCheckpointPreserved(
+  before: CheckpointSnapshot | null | undefined,
+  after: CheckpointSnapshot | null | undefined,
+  pendingToken: string | null,
+): void {
+  const valid = (v: CheckpointSnapshot | null | undefined) =>
+    !!v && Number.isSafeInteger(v.blockCount) && v.blockCount > 0 &&
+    Number.isSafeInteger(v.cardCount) && v.cardCount >= 0 &&
+    typeof v.pendingTokenPresent === 'boolean';
+  if (!valid(before) || !valid(after)) throw new Error('checkpoint unreadable; stopped before further edits');
+  if (after!.cardCount < before!.cardCount || after!.blockCount < before!.blockCount - 2 ||
+      (pendingToken !== null && !after!.pendingTokenPresent)) {
+    throw new Error(`checkpoint lost saved content (blocks ${before!.blockCount} → ${after!.blockCount}, cards ${before!.cardCount} → ${after!.cardCount}); stopped before further edits`);
+  }
 }
 
 async function fillBody(
@@ -1533,9 +1602,9 @@ async function insertCodeBlocks(
       // before continuing with the remaining tokens.
       const morePending = step < codeBlocks.length - 1;
       if (morePending && ok % 3 === 0) {
-        const beforeReload = await client.eval<number>(
-          `document.querySelectorAll(${JSON.stringify(selectors.composer)} [data-testid="markdown-code-block"]).length`,
-        );
+        const pendingToken = codeBlocks[sourceIndex - 1]?.token ?? null;
+        const checkpointExpr = checkpointSnapshotExpr(selectors.composer, pendingToken);
+        const beforeReload = await client.eval<CheckpointSnapshot | null>(checkpointExpr);
         console.log(`  · checkpoint after ${ok} code cards: waiting for autosave…`);
         await sleep(5000);
         await client.send('Page.reload', { ignoreCache: false });
@@ -1545,15 +1614,9 @@ async function insertCodeBlocks(
         ).catch(() => false);
         if (!mounted) throw new Error(`code checkpoint reload failed: composer did not remount after ${ok} cards`);
         await ensureDraftId(client, draftId);
-        const afterReload = await client.eval<number>(
-          `document.querySelectorAll(${JSON.stringify(selectors.composer)} [data-testid="markdown-code-block"]).length`,
-        );
-        if (afterReload < beforeReload) {
-          throw new Error(
-            `code checkpoint lost unsaved cards (${beforeReload} → ${afterReload}); stopped to prevent corruption`,
-          );
-        }
-        console.log(`  ✓ checkpoint reloaded (${afterReload} code cards preserved)`);
+        const afterReload = await client.eval<CheckpointSnapshot | null>(checkpointExpr);
+        assertCheckpointPreserved(beforeReload, afterReload, pendingToken);
+        console.log(`  ✓ checkpoint reloaded (${afterReload!.cardCount} code cards, ${afterReload!.blockCount} blocks preserved)`);
         await sleep(800);
       }
     }
