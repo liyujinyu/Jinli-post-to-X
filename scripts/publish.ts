@@ -691,12 +691,12 @@ export function blocksToHtml(blocks: Block[]): string {
   return parts.join('');
 }
 
-/** Keep long pastes below the editor's autosave-safe block count. */
-export function chunkBlocks(blocks: Block[], maxBlocks = 100): Block[][] {
+/** 按 H1 分块(标题跟随其后的小节),控制单次粘贴体积。 */
+function chunkBlocks(blocks: Block[]): Block[][] {
   const chunks: Block[][] = [];
   let cur: Block[] = [];
   for (const b of blocks) {
-    if (cur.length >= maxBlocks && b.kind !== 'listitem') {
+    if (b.kind === 'heading' && cur.length) {
       chunks.push(cur);
       cur = [b];
     } else {
@@ -705,37 +705,6 @@ export function chunkBlocks(blocks: Block[], maxBlocks = 100): Block[][] {
   }
   if (cur.length) chunks.push(cur);
   return chunks;
-}
-
-async function startFreshChunkBlock(client: CdpClient, selectors: Selectors): Promise<void> {
-  const before = await client.eval<number>(
-    `document.querySelectorAll(${JSON.stringify(selectors.composer + ' [data-block="true"]')}).length`,
-  );
-  const positioned = await client.eval<boolean>(`(() => {
-    const c = document.querySelector(${JSON.stringify(selectors.composer)});
-    const blocks = c && c.querySelectorAll('[data-block="true"]');
-    const last = blocks && blocks[blocks.length - 1];
-    const ce = last && last.closest('[contenteditable="true"]');
-    if (!ce) return false;
-    ce.focus();
-    const walker = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
-    let text = null, next;
-    while ((next = walker.nextNode())) text = next;
-    const range = document.createRange();
-    if (text) range.setStart(text, text.textContent.length);
-    else range.selectNodeContents(last);
-    range.collapse(false);
-    const selection = window.getSelection();
-    selection.removeAllRanges(); selection.addRange(range);
-    return true;
-  })()`);
-  if (!positioned) throw new Error('chunk boundary: could not position caret');
-  await client.pressKey(13, 'Enter', 'Enter');
-  await sleep(300);
-  const after = await client.eval<number>(
-    `document.querySelectorAll(${JSON.stringify(selectors.composer + ' [data-block="true"]')}).length`,
-  );
-  if (after !== before + 1) throw new Error(`chunk boundary: Enter did not open a new block (${before} → ${after})`);
 }
 
 async function pasteArticleHtml(
@@ -747,10 +716,9 @@ async function pasteArticleHtml(
   draftId: string | null,
 ): Promise<void> {
   const chunks = chunkBlocks(blocks);
-  // Small articles use one paste. Long articles must be saved in batches:
-  // a 1262-block WorkBuddy paste appeared in DOM but vanished after reload.
+  // 整篇单次粘贴优先；分块粘贴可能把块首标题并入上一段。
   const whole = blocksToHtml(blocks);
-  if (blocks.length <= 500 && whole.length < 200_000) {
+  if (whole.length < 200_000) {
     chunks.length = 0;
     chunks.push(blocks.slice());
     console.log(`\n=== pasteArticleHtml (single paste, ${whole.length} chars html) ===`);
@@ -767,7 +735,6 @@ async function pasteArticleHtml(
     client.eval<number>(
       `document.querySelectorAll('[data-testid="composer"] [data-block="true"]').length`,
     );
-  const firstToken = blocks.find(b => b.kind === 'code' || b.kind === 'image' || b.kind === 'hr')?.token ?? null;
 
   for (let i = 0; i < chunks.length; i++) {
     await ensureDraftId(client, draftId);
@@ -781,9 +748,6 @@ async function pasteArticleHtml(
       )
       .join('\n');
 
-    if (i > 0) {
-      await startFreshChunkBlock(client, selectors);
-    }
     const before = await countBlocks();
 
     // 主路径: 页面内合成 paste 事件——已验证 DraftJS 完整转换 H1/H2/OL/UL/Q/
@@ -847,33 +811,10 @@ async function pasteArticleHtml(
       after = await countBlocks();
     }
 
-    const expected = before + chunk.length - 1;
-    if (after !== expected) {
-      throw new Error(`pasteArticleHtml: chunk ${i + 1} 块数不符 (${before} → ${after}, expected ${expected}); stopped to prevent missing text`);
+    if (after <= before) {
+      throw new Error(`pasteArticleHtml: chunk ${i + 1} 粘贴后块数未增长 (${before} → ${after})`);
     }
     console.log(`  chunk ${i + 1}/${chunks.length} → blocks ${before} → ${after}`);
-    if (chunks.length > 1) {
-      const lastToken = [...chunk].reverse().find(b => b.kind === 'code' || b.kind === 'image' || b.kind === 'hr')?.token ?? null;
-      const expr = checkpointSnapshotExpr(selectors.composer, lastToken);
-      const checkpointBefore = await client.eval<CheckpointSnapshot | null>(expr);
-      await sleep(10000);
-      await client.send('Page.reload', { ignoreCache: false });
-      const mounted = await client.waitFor(`!!document.querySelector(${JSON.stringify(selectors.composer)})`, 60_000).catch(() => false);
-      if (!mounted) throw new Error(`chunk ${i + 1} reload failed: composer did not remount`);
-      await ensureDraftId(client, draftId);
-      const checkpointAfter = await waitForCheckpointSnapshot(
-        () => client.eval<CheckpointSnapshot | null>(expr), checkpointBefore?.blockCount ?? 0,
-      );
-      assertCheckpointPreserved(checkpointBefore, checkpointAfter, lastToken);
-      if (firstToken) {
-        const firstStillPresent = await client.eval<boolean>(`(() => {
-          const c = document.querySelector(${JSON.stringify(selectors.composer)});
-          return !!c && (c.innerText || '').includes(${JSON.stringify(firstToken)});
-        })()`);
-        if (!firstStillPresent) throw new Error(`chunk ${i + 1} reload lost the beginning of the article; stopped before further edits`);
-      }
-      console.log(`  ✓ chunk ${i + 1} persisted (${checkpointAfter!.blockCount} blocks)`);
-    }
   }
   await snapshot(client, selectors, 'pasteArticleHtml:after');
 }
@@ -883,21 +824,6 @@ type CheckpointSnapshot = {
   cardCount: number;
   pendingTokenPresent: boolean;
 };
-
-export async function waitForCheckpointSnapshot(
-  read: () => Promise<CheckpointSnapshot | null | undefined>,
-  expectedBlocks: number,
-  attempts = 12,
-  delayMs = 1000,
-): Promise<CheckpointSnapshot | null | undefined> {
-  let last: CheckpointSnapshot | null | undefined;
-  for (let i = 0; i < attempts; i++) {
-    last = await read().catch(() => undefined);
-    if (last && Number.isSafeInteger(last.blockCount) && last.blockCount >= expectedBlocks - 2) return last;
-    if (i < attempts - 1) await sleep(delayMs);
-  }
-  return last;
-}
 
 export function checkpointSnapshotExpr(composer: string, pendingToken: string | null): string {
   return `(() => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, chunkBlocks, convertTablesToText, parseArgs, waitForCheckpointSnapshot } from './publish';
+import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs } from './publish';
 import type { Block } from './markdown';
 
 describe('rich HTML assembly regressions', () => {
@@ -61,19 +61,6 @@ describe('audit gate', () => {
 });
 
 describe('long article save checkpoint', () => {
-  test('retries a transient empty post-reload snapshot instead of failing immediately', async () => {
-    let reads = 0;
-    const saved = { blockCount: 100, cardCount: 0, pendingTokenPresent: true };
-    const result = await waitForCheckpointSnapshot(async () => (++reads === 1 ? undefined : saved), 100, 3, 0);
-    expect(result).toEqual(saved);
-    expect(reads).toBe(2);
-  });
-  test('splits oversized bodies without cutting through a contiguous list', () => {
-    const p = (text: string): Block => ({ kind: 'paragraph', text, runs: [{ text }] });
-    const li = (text: string): Block => ({ kind: 'listitem', ordered: false, text, runs: [{ text }], token: `XAP-${text}` });
-    const chunks = chunkBlocks([p('a'), li('1'), li('2'), p('b'), p('c')], 2);
-    expect(chunks.map(c => c.length)).toEqual([3, 2]);
-  });
   test('queries inside the composer and returns numeric block and native card counts', () => {
     const blocks = [
       { innerText: 'remaining token', querySelector: () => null },
