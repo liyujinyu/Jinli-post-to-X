@@ -22,11 +22,11 @@ import { writeFile, mkdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
-import { connect, CdpClient, CdpBrowser, sleep } from './cdp.ts';
+import { connect, CdpClient, sleep } from './cdp.ts';
 import { copyImage, paste, deleteSelection, pasteImage, sendKeys } from './os-clipboard.ts';
-import { parseArticle, parseRuns, imageToken, type Block, type InlineRun } from './markdown.ts';
+import { parseArticle, parseRuns, type Block, type InlineRun } from './markdown.ts';
 import { auditDraft, printReport } from './audit.ts';
 
 /** Resolve a path relative to this script file (works on Bun and Node). */
@@ -1815,7 +1815,7 @@ async function insertImages(
 }
 
 // ---------------------------------------------------------------------------
-// Tables → screenshot images (markdown tables have no X-native pipeline here)
+// Tables → copyable labeled text (X Articles do not document a native table block)
 // ---------------------------------------------------------------------------
 
 function escapeHtml(s: string): string {
@@ -1826,124 +1826,34 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-/** Render one markdown table cell to HTML, honoring bold/italic/links. */
-function inlineHtml(cell: string): string {
-  let html = '';
-  for (const r of parseRuns(cell)) {
-    let t = escapeHtml(r.text);
-    if (r.url) t = `<a href="${escapeHtml(r.url)}" style="color:#1d9bf0;text-decoration:none">${t}</a>`;
-    if (r.bold) t = `<strong>${t}</strong>`;
-    if (r.italic) t = `<em>${t}</em>`;
-    html += t;
-  }
-  return html;
-}
-
-/** Standalone HTML page for one table, X-article look (≈720px body width). */
-function tableHtml(rows: string[][]): string {
-  const th = (c: string) =>
-    `<th style="border:1px solid #cfd9de;padding:8px 12px;background:#f7f9f9;text-align:left;font-weight:700;vertical-align:top">${inlineHtml(c)}</th>`;
-  const td = (c: string) =>
-    `<td style="border:1px solid #cfd9de;padding:8px 12px;vertical-align:top">${inlineHtml(c)}</td>`;
-  const [head, ...body] = rows;
-  const headRow = head ? `<tr>${head.map(th).join('')}</tr>` : '';
-  const bodyRows = body.map((r) => `<tr>${r.map(td).join('')}</tr>`).join('');
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
-    html,body{margin:0;padding:0;background:#fff}
-    table{border-collapse:collapse;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
-      font-size:16px;line-height:1.5;color:#0f1419;width:max-content;max-width:720px;table-layout:auto}
-  </style></head><body><table>${headRow}${bodyRows}</table></body></html>`;
-}
-
-/**
- * Render every markdown table to a PNG (HTML → separate Chrome tab →
- * Page.captureScreenshot with viewport sized to content, @2x) and REPLACE the
- * table block with a normal image block, so the already-verified image paste
- * pipeline inserts it in place. On render failure the table degrades to
- * plain-text row paragraphs (content never silently disappears).
- */
-async function convertTablesToImages(
-  browser: CdpBrowser,
-  article: { blocks: Block[] },
-  mdDir: string,
-): Promise<void> {
-  const tables = article.blocks
-    .map((b, i) => ({ b, i }))
-    .filter((x): x is { b: Extract<Block, { kind: 'table' }>; i: number } => x.b.kind === 'table');
-  if (!tables.length) return;
-  console.log(`\n=== convertTablesToImages (${tables.length} tables → PNG) ===`);
-
-  let imgTotal = article.blocks.filter((b) => b.kind === 'image').reduce((max, b) => {
-    const m = (b as { token?: string }).token?.match(/XAP-IMG-(\d+)-/);
-    return Math.max(max, m ? Number(m[1]) : 0);
-  }, 0);
-
-  for (let n = 0; n < tables.length; n++) {
-    const { b, i } = tables[n]!;
-    const htmlPath = path.join(mdDir, `_jptx_table_${n + 1}.html`);
-    const pngPath = path.join(mdDir, `_jptx_table_${n + 1}.png`);
-    let done = false;
-    try {
-      await writeFile(htmlPath, tableHtml(b.rows), 'utf-8');
-      // Separate tab so the draft tab is never navigated away.
-      const { targetId } = await browser.send<{ targetId: string }>('Target.createTarget', {
-        url: 'about:blank',
-      });
-      const { sessionId } = await browser.send<{ sessionId: string }>(
-        'Target.attachToTarget',
-        { targetId, flatten: true },
-      );
-      const t = new CdpClient(browser, sessionId);
-      await t.enable();
-      try {
-        await t.navigate(pathToFileURL(htmlPath).href);
-        await t.waitFor('!!document.querySelector("table")', 10_000);
-        await sleep(400); // fonts settle
-        const dim = await t.eval<{ w: number; h: number }>(
-          `(() => { const e = document.documentElement;
-             return { w: Math.max(e.scrollWidth, document.body.scrollWidth),
-                      h: Math.max(e.scrollHeight, document.body.scrollHeight) }; })()`,
-        );
-        await t.send('Emulation.setDeviceMetricsOverride', {
-          width: Math.ceil(dim.w),
-          height: Math.ceil(dim.h),
-          deviceScaleFactor: 2,
-          mobile: false,
-        });
-        await sleep(300);
-        const { data } = await t.send<{ data: string }>('Page.captureScreenshot', {
-          format: 'png',
-        });
-        await writeFile(pngPath, Buffer.from(data, 'base64'));
-        done = fs.existsSync(pngPath);
-      } finally {
-        await browser.send('Target.closeTarget', { targetId }).catch(() => {});
-      }
-    } catch (e) {
-      console.warn(`  ! table ${n + 1} render failed: ${(e as Error).message}`);
+export function convertTablesToText(article: { blocks: Block[] }): void {
+  const out: Block[] = [];
+  let tables = 0;
+  for (const block of article.blocks) {
+    if (block.kind !== 'table') {
+      out.push(block);
+      continue;
     }
-
-    if (done) {
-      imgTotal++;
-      article.blocks[i] = {
-        kind: 'image',
-        path: pngPath,
-        raw: b.raw.join(' ').slice(0, 60),
-        token: imageToken(imgTotal),
-      };
-      console.log(`  ✓ table ${n + 1} → ${path.basename(pngPath)} (${b.rows.length} rows)`);
-    } else {
-      // Degrade to plain-text paragraphs — never lose content silently.
-      console.warn(`  ! table ${n + 1} downgraded to plain-text paragraphs`);
-      const paras: Block[] = b.rows.map((row) => {
-        const text = row.map((c) => parseRuns(c).map((r) => r.text).join('')).join('　|　');
-        return { kind: 'paragraph', text, runs: [{ text }] } as Block;
-      });
-      article.blocks.splice(i, 1, ...paras);
-      // spliced indices after this one shifted — recompute remaining targets.
-      for (let m = n + 1; m < tables.length; m++) tables[m]!.i += paras.length - 1;
+    tables++;
+    const [headers = [], ...rows] = block.rows;
+    const lines = rows.length
+      ? rows.map((row, index) =>
+          `第 ${index + 1} 行｜` +
+          row.map((cell, column) =>
+            `${headers[column] || `第 ${column + 1} 列`}：${cell}`
+          ).join('；'))
+      : [`表格列｜${headers.join('；')}`];
+    for (const line of lines) {
+      const runs = parseRuns(line);
+      out.push({ kind: 'paragraph', text: runs.map(r => r.text).join(''), runs });
     }
   }
+  article.blocks.splice(0, article.blocks.length, ...out);
+  if (tables) console.log(`[tables] ${tables} tables → copyable text rows (no screenshots)`);
+}
+
+export function assertAuditPassed(pass: boolean, draftUrl: string): void {
+  if (!pass) throw new Error(`Draft audit failed; NOT ready. Inspect draft: ${draftUrl}`);
 }
 
 
@@ -2078,9 +1988,8 @@ async function main() {
   });
 
   try {
-    // Tables first: rendered to PNGs in a side tab, then treated as body
-    // images by everything below (including the audit).
-    await convertTablesToImages(browser, article, path.dirname(path.resolve(args.mdPath)));
+    // Keep table contents as editable, copyable text instead of screenshots.
+    convertTablesToText(article);
     const imageBlocks = article.blocks.filter(
       (b): b is Block & { kind: 'image' } => b.kind === 'image',
     );
@@ -2193,6 +2102,7 @@ async function main() {
       console.log('[audit] ⚠ 存在不一致项——可在浏览器里修复后,单独复检:');
       console.log(`[audit]   bun ${relPath('audit.ts')} ${args.mdPath} <draftUrlFragment>`);
     }
+    assertAuditPassed(auditPass, await client.eval<string>('location.href'));
 
     await snapshot(client, selectors, 'draft-ready');
     // Save a screenshot next to the markdown so positions can be eyeballed.

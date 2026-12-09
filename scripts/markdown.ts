@@ -95,7 +95,7 @@ export function quoteToken(i: number): string {
   return `XAP-Q-${i}-PLACEHOLDER`;
 }
 
-/** Token for table #`i` (1-based) — replaced by a rendered screenshot image. */
+/** Token for table #`i` (1-based) — removed during table-to-text conversion. */
 export function tableToken(i: number): string {
   return `XAP-TBL-${i}-PLACEHOLDER`;
 }
