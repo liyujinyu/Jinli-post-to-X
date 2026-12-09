@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs, reopenDraftFromList } from './publish';
+import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, convertTablesToText, parseArgs, reopenDraftFromList, selectTokenExpr } from './publish';
 import type { Block } from './markdown';
 
 describe('rich HTML assembly regressions', () => {
@@ -61,6 +61,12 @@ describe('audit gate', () => {
 });
 
 describe('long article save checkpoint', () => {
+  test('focuses the editor before selecting the exact token', () => {
+    const expr = selectTokenExpr('XAP-CODE-1-PLACEHOLDER', {
+      composer: '[data-testid="composer"]', contentRoot: '[data-contents="true"]', contentEditable: '[contenteditable="true"]',
+    } as any);
+    expect(expr.indexOf('ce.focus()')).toBeLessThan(expr.indexOf('sel.addRange(range)'));
+  });
   test('reopens the exact draft through the list instead of reloading its edit URL', async () => {
     const calls: string[] = [];
     const fake = {

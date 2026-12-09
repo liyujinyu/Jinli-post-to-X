@@ -269,10 +269,12 @@ function titleSetterExpr(title: string, selectors: Selectors): string {
  * selection is then OS-DELETED and the image OS-pasted into the same spot, so
  * the image lands precisely where the author placed it in the markdown.
  */
-function selectTokenExpr(token: string, selectors: Selectors): string {
+export function selectTokenExpr(token: string, selectors: Selectors): string {
   return `(() => {
     const composer = document.querySelector(${JSON.stringify(selectors.composer)});
     if (!composer) return { ok: false, reason: 'no-composer' };
+    const ce = composer.querySelector(${JSON.stringify(selectors.contentEditable)}) || composer;
+    if (ce.focus) ce.focus();
     const root = composer.querySelector(${JSON.stringify(selectors.contentRoot)}) || composer;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
     const tok = ${JSON.stringify(token)};
@@ -288,8 +290,6 @@ function selectTokenExpr(token: string, selectors: Selectors): string {
         const sel = window.getSelection();
         sel.removeAllRanges();
         sel.addRange(range);
-        const ce = composer.querySelector(${JSON.stringify(selectors.contentEditable)}) || composer;
-        if (ce.focus) ce.focus();
         // Report whether the DOM selection actually holds the token. DraftJS
         // syncs its internal selection from selectionchange ASYNC — callers
         // must wait (and re-verify) before insertText / OS-paste, or the edit
@@ -616,6 +616,41 @@ async function ensureDraftId(client: CdpClient, draftId: string | null): Promise
       `draft id 变化: 期望 ${draftId},实际 ${cur}(X 自动保存重载后重定向到了别的草稿)。已中止以防章节错位,请重跑。`,
     );
   }
+}
+
+/** X redirects a hard reload of /edit/<id> back to the Articles list.
+ * Reopen the saved draft by a real click on its exact list link instead. */
+export async function reopenDraftFromList(
+  client: CdpClient,
+  draftId: string,
+  composer: string,
+  expectedBlocks: number,
+): Promise<void> {
+  const editPath = `/compose/articles/edit/${draftId}`;
+  const linkSelector = `a[href="${editPath}"]`;
+  await client.send('Page.navigate', { url: 'https://x.com/compose/articles' });
+  const listed = await client.waitFor(
+    `location.pathname === '/compose/articles' && !!document.querySelector(${JSON.stringify(linkSelector)})`,
+    60_000,
+  ).catch(() => false);
+  if (!listed) throw new Error(`saved draft ${draftId} not found in Articles list`);
+  const rect = await client.eval<{ x: number; y: number } | null>(`(() => {
+    const a = document.querySelector(${JSON.stringify(linkSelector)});
+    if (!a) return null;
+    a.scrollIntoView({ block: 'center' });
+    const r = a.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  if (!rect) throw new Error(`saved draft ${draftId} link disappeared`);
+  await client.bringToFront();
+  await client.clickAt(rect.x, rect.y);
+  const hydrated = await client.waitFor(`(() => {
+    const c = document.querySelector(${JSON.stringify(composer)});
+    return location.pathname === ${JSON.stringify(editPath)} &&
+      !!c && c.querySelectorAll('[data-block="true"]').length >= ${Math.max(1, expectedBlocks - 2)};
+  })()`, 60_000).catch(() => false);
+  if (!hydrated) throw new Error(`saved draft ${draftId} did not reopen with ${expectedBlocks} blocks`);
+  await ensureDraftId(client, draftId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1380,9 @@ async function insertCodeBlocks(
     }
 
     let done = false;
+    let cardInserted = false;
     for (let attempt = 0; attempt < 2 && !done; attempt++) {
+      if (!cardInserted) {
       // Step 1: collapsed caret inside the token block; stash the code text.
       const prep = await client.eval<{ status: string }>(
         `(() => { try {
@@ -1453,6 +1490,8 @@ async function insertCodeBlocks(
         continue;
       }
       await sleep(1500);
+      cardInserted = true;
+      }
 
       // Step 4: clear ONLY the exact leftover token. A broad
       // selectNodeContents + OS DELETE can use DraftJS's stale internal
@@ -1563,22 +1602,18 @@ async function insertCodeBlocks(
       // Prompt-heavy articles trigger an editor remount after several large
       // code cards. Once that happens, DraftJS keeps a stale internal selection
       // and every later code/image insertion misses. Checkpoint every 3 cards:
-      // wait for autosave, reload this exact draft, and verify all cards survived
+      // wait for autosave, reopen this exact draft from the list, and verify all cards survived
       // before continuing with the remaining tokens.
       const morePending = step < codeBlocks.length - 1;
       if (morePending && ok % 3 === 0) {
         const pendingToken = codeBlocks[sourceIndex - 1]?.token ?? null;
         const checkpointExpr = checkpointSnapshotExpr(selectors.composer, pendingToken);
         const beforeReload = await client.eval<CheckpointSnapshot | null>(checkpointExpr);
+        assertCheckpointPreserved(beforeReload, beforeReload, pendingToken);
+        if (!draftId) throw new Error('code checkpoint: draft ID missing');
         console.log(`  · checkpoint after ${ok} code cards: waiting for autosave…`);
         await sleep(5000);
-        await client.send('Page.reload', { ignoreCache: false });
-        const mounted = await client.waitFor(
-          `!!document.querySelector(${JSON.stringify(selectors.composer)})`,
-          60_000,
-        ).catch(() => false);
-        if (!mounted) throw new Error(`code checkpoint reload failed: composer did not remount after ${ok} cards`);
-        await ensureDraftId(client, draftId);
+        await reopenDraftFromList(client, draftId, selectors.composer, beforeReload!.blockCount);
         const afterReload = await client.eval<CheckpointSnapshot | null>(checkpointExpr);
         assertCheckpointPreserved(beforeReload, afterReload, pendingToken);
         console.log(`  ✓ checkpoint reloaded (${afterReload!.cardCount} code cards, ${afterReload!.blockCount} blocks preserved)`);
