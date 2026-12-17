@@ -462,6 +462,8 @@ async function createDraft(
   recoverExisting = false,
 ): Promise<void> {
   console.log('\n=== createDraft ===');
+  // Rollouts can serve either editor; do not change legacy descendant selectors.
+  selectors = { ...selectors, composer: selectors.composer + ', [data-article-part="body"][data-lexical-editor="true"]' };
   const titlePresent = `(()=>{ const sels=${jsList(selectors.titleInput)}; return ${anySelectorExpr(selectors.titleInput)}; })()`;
   const currentUrl = await client.eval<string>('location.href').catch(() => '');
   if (recoverExisting && /\/compose\/articles\/edit\//.test(currentUrl)) {
@@ -478,7 +480,7 @@ async function createDraft(
   }
 
   await client.navigate('https://x.com/compose/articles');
-  await sleep(3000);
+  await client.waitFor(`!!document.querySelector(${JSON.stringify(selectors.composer)}) || [...document.querySelectorAll('button,a')].some(e => e.offsetParent !== null && ['撰写','Write','写文章','寫文章','記事を書く'].includes((e.innerText || '').trim()))`, 60_000);
 
   // Already in the editor? (e.g. direct nav to an edit URL)
   if (await client.waitFor(titlePresent, 3000).catch(() => false)) {
@@ -2101,7 +2103,7 @@ async function main() {
     // Navigating an already-mounted DraftJS editor to a second new article can
     // leave X's React route as a blank shell. A fresh target avoids that stale
     // editor state; --finish-only intentionally attaches to the existing tab.
-    newTab: !args.finishOnly,
+    newTab: false,
   });
 
   try {
@@ -2115,6 +2117,11 @@ async function main() {
     if (args.finishOnly) {
       // --finish-only: 内容已在草稿里(此前崩溃),只跑收尾阶段(分割线/图/封面/审计)。
        await createDraft(client, selectors, true);
+      if (await client.eval<boolean>('!!document.querySelector(\'[data-article-part="body"][data-lexical-editor="true"]\')')) {
+        const { assembleLexical } = await import('./lexical');
+        await assembleLexical(client, article, true);
+        return;
+      }
       draftId = await client.eval<string | null>(DRAFT_ID_EXPR).catch(() => null);
       console.log(`[draftId][finish-only] ${draftId ?? '(unknown)'}`);
     } else {
@@ -2167,6 +2174,12 @@ async function main() {
         console.log(`[prefill] 已自动清空恢复内容 ✓`);
       }
       await fillTitle(client, article.title, selectors);
+      if (await client.eval<boolean>('!!document.querySelector(\'[data-article-part="body"][data-lexical-editor="true"]\')')) {
+        if (args.noImages) throw new Error('--no-images is not supported by the Lexical full-audit path');
+        const { assembleLexical } = await import('./lexical');
+        await assembleLexical(client, article);
+        return;
+      }
       if (args.pasteHtml) {
         await pasteArticleHtml(
           browser,
