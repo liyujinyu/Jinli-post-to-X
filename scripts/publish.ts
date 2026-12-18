@@ -88,11 +88,13 @@ export function parseArgs(argv: string[]): Args {
 
 const DEFAULT_SELECTORS = {
   titleInput: [
+    'textarea[data-article-part="title"]',
     'textarea[placeholder="添加标题"]',
     'textarea[placeholder="Add a title"]',
     'textarea[placeholder="タイトルを追加"]',
     'textarea[placeholder="제목 추가"]',
     'textarea[name="Article Title"]',
+    'textarea[name="文章标题"]',
   ],
   composer: '[data-testid="composer"]',
   contentRoot: '[data-contents="true"]',
@@ -456,6 +458,14 @@ async function clickQuoteButton(client: CdpClient, selectors: Selectors): Promis
 // Steps
 // ---------------------------------------------------------------------------
 
+const LEXICAL_BODY_SELECTOR = '[data-article-part="body"][data-lexical-editor="true"]';
+
+async function isLexicalEditor(client: CdpClient): Promise<boolean> {
+  return client
+    .eval<boolean>(`!!document.querySelector(${JSON.stringify(LEXICAL_BODY_SELECTOR)})`)
+    .catch(() => false);
+}
+
 async function createDraft(
   client: CdpClient,
   selectors: Selectors,
@@ -463,7 +473,7 @@ async function createDraft(
 ): Promise<void> {
   console.log('\n=== createDraft ===');
   // Rollouts can serve either editor; do not change legacy descendant selectors.
-  selectors = { ...selectors, composer: selectors.composer + ', [data-article-part="body"][data-lexical-editor="true"]' };
+  selectors = { ...selectors, composer: `${selectors.composer}, ${LEXICAL_BODY_SELECTOR}` };
   const titlePresent = `(()=>{ const sels=${jsList(selectors.titleInput)}; return ${anySelectorExpr(selectors.titleInput)}; })()`;
   const currentUrl = await client.eval<string>('location.href').catch(() => '');
   if (recoverExisting && /\/compose\/articles\/edit\//.test(currentUrl)) {
@@ -2116,8 +2126,8 @@ async function main() {
     let draftId: string | null = null;
     if (args.finishOnly) {
       // --finish-only: 内容已在草稿里(此前崩溃),只跑收尾阶段(分割线/图/封面/审计)。
-       await createDraft(client, selectors, true);
-      if (await client.eval<boolean>('!!document.querySelector(\'[data-article-part="body"][data-lexical-editor="true"]\')')) {
+      await createDraft(client, selectors, true);
+      if (await isLexicalEditor(client)) {
         const { assembleLexical } = await import('./lexical');
         await assembleLexical(client, article, true);
         return;
@@ -2125,19 +2135,30 @@ async function main() {
       draftId = await client.eval<string | null>(DRAFT_ID_EXPR).catch(() => null);
       console.log(`[draftId][finish-only] ${draftId ?? '(unknown)'}`);
     } else {
-       // A normal run always starts a fresh draft. Reusing the currently open
-       // edit URL caused autosaved content from earlier runs to be merged into
-       // the new article. Existing-draft recovery is reserved for --finish-only.
-       await createDraft(client, selectors, false);
+      // A normal run always starts a fresh draft. Reusing the currently open
+      // edit URL caused autosaved content from earlier runs to be merged into
+      // the new article. Existing-draft recovery is reserved for --finish-only.
+      await createDraft(client, selectors, false);
       // 记录本run的草稿 id——后续所有阶段用它核对,防止 X 自动保存重载后
       // 把页面重定向回「最近草稿」造成章节错位(2026-11-04 事故根因)。
       draftId = await client.eval<string | null>(DRAFT_ID_EXPR).catch(() => null);
       console.log(`[draftId] ${draftId ?? '(unknown)'}`);
+
+      // X 正在灰度切换新版 Lexical 与旧版 DraftJS 编辑器：创建草稿后立即识别，
+      // Lexical 走独立路径，避免误用 DraftJS 专属的 [data-testid="composer"] 检查。
+      if (await isLexicalEditor(client)) {
+        await fillTitle(client, article.title, selectors);
+        if (args.noImages) throw new Error('--no-images is not supported by the Lexical full-audit path');
+        const { assembleLexical } = await import('./lexical');
+        await assembleLexical(client, article);
+        return;
+      }
+
       // 新鲜草稿守卫: X 会把上个会话的未保存内容恢复进「新建」的草稿
       // (2026-11-04 双份文章叠写事故)。装配开始前草稿必须接近空白。
       const prefill = await client
         .eval<number>(
-          `((document.querySelector(${JSON.stringify(selectors.composer)})?.innerText || '').trim()).length`,
+          `(() => { const c = document.querySelector(${JSON.stringify(selectors.composer)}); return c ? ((c.innerText || '').trim()).length : -1; })()`,
         )
         .catch(() => -1);
       if (prefill < 0) throw new Error('createDraft 后找不到 composer');
@@ -2174,12 +2195,6 @@ async function main() {
         console.log(`[prefill] 已自动清空恢复内容 ✓`);
       }
       await fillTitle(client, article.title, selectors);
-      if (await client.eval<boolean>('!!document.querySelector(\'[data-article-part="body"][data-lexical-editor="true"]\')')) {
-        if (args.noImages) throw new Error('--no-images is not supported by the Lexical full-audit path');
-        const { assembleLexical } = await import('./lexical');
-        await assembleLexical(client, article);
-        return;
-      }
       if (args.pasteHtml) {
         await pasteArticleHtml(
           browser,

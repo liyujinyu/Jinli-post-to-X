@@ -8,13 +8,15 @@
 
 ```jsonc
 {
-  // 标题输入框：DraftJS 之外的独立 textarea。中文 locale 实测命中第一个。
+  // 标题输入框：DraftJS / Lexical 独立 textarea。优先匹配 Lexical data-article-part 与中文 placeholder。
   "titleInput": [
+    "textarea[data-article-part=\"title\"]",
     "textarea[placeholder=\"添加标题\"]",
     "textarea[placeholder=\"Add a title\"]",
     "textarea[placeholder=\"タイトルを追加\"]",
     "textarea[placeholder=\"제목 추가\"]",
-    "textarea[name=\"Article Title\"]"
+    "textarea[name=\"Article Title\"]",
+    "textarea[name=\"文章标题\"]"
   ],
 
   // 正文编辑器（DraftJS 容器）——填正文、插图、计数的根
