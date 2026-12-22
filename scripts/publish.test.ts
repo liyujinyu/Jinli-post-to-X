@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, chunkBlocks, convertTablesToText, parseArgs, reopenDraftFromList, selectTokenExpr } from './publish';
+import { assertAuditPassed, assertCheckpointPreserved, blocksToHtml, checkpointSnapshotExpr, chunkBlocks, convertTablesToText, detectImageMime, parseArgs, reopenDraftFromList, selectTokenExpr } from './publish';
 import type { Block } from './markdown';
 
 describe('rich HTML assembly regressions', () => {
@@ -107,5 +107,11 @@ describe('long article save checkpoint', () => {
     expect(() => assertCheckpointPreserved(before, undefined, 'next')).toThrow('checkpoint unreadable');
     expect(() => assertCheckpointPreserved(before, { blockCount: 1262, cardCount: 3, pendingTokenPresent: true }, 'next'))
       .not.toThrow();
+  });
+
+  test('detects image MIME from magic bytes even when extension disagrees', () => {
+    expect(detectImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), 'misnamed.png')).toBe('image/jpeg');
+    expect(detectImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'pic.jpg')).toBe('image/png');
+    expect(detectImageMime(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]), 'pic.png')).toBe('image/webp');
   });
 });

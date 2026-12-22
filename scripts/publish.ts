@@ -757,29 +757,79 @@ export function chunkBlocks(blocks: Block[], maxBlocks = 100): Block[][] {
 async function startFreshChunkBlock(client: CdpClient, composer: string): Promise<void> {
   const countExpr = `document.querySelectorAll(${JSON.stringify(composer + ' [data-block="true"]')}).length`;
   const before = await client.eval<number>(countExpr);
-  const positioned = await client.eval<boolean>(`(() => {
-    const c = document.querySelector(${JSON.stringify(composer)});
-    const blocks = c && c.querySelectorAll('[data-block="true"]');
-    const last = blocks && blocks[blocks.length - 1];
-    const ce = last && last.closest('[contenteditable="true"]');
-    if (!ce) return false;
-    ce.focus();
-    const walker = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
-    let text = null, next;
-    while ((next = walker.nextNode())) text = next;
-    const range = document.createRange();
-    if (text) range.setStart(text, text.textContent.length);
-    else range.selectNodeContents(last);
-    range.collapse(false);
-    const selection = window.getSelection();
-    selection.removeAllRanges(); selection.addRange(range);
-    return true;
-  })()`);
-  if (!positioned) throw new Error('chunk boundary: could not position caret');
+  const firstBefore = await client.eval<string>(
+    `(() => { const b = document.querySelector(${JSON.stringify(composer + ' [data-block="true"]')}); return (b?.innerText || '').trim().slice(0, 30); })()`,
+  );
+
+  let caretLocked = false;
+  for (let attempt = 0; attempt < 3 && !caretLocked; attempt++) {
+    const rect = await client.eval<{ ok: boolean; x: number; y: number }>(`(() => {
+      const c = document.querySelector(${JSON.stringify(composer)});
+      const blocks = c && c.querySelectorAll('[data-block="true"]');
+      const last = blocks && blocks[blocks.length - 1];
+      if (!last) return { ok: false, x: 0, y: 0 };
+      last.scrollIntoView({ block: 'center' });
+      const r = last.getBoundingClientRect();
+      return { ok: true, x: r.x + Math.max(8, r.width - 12), y: r.y + Math.max(4, r.height - 6) };
+    })()`);
+    if (!rect?.ok) throw new Error('chunk boundary: could not locate last block');
+    // Genuine CDP mouse click so DraftJS updates its internal EditorState selection
+    // after reopenDraftFromList (programmatic addRange alone is ignored by DraftJS).
+    await client.clickAt(rect.x, rect.y);
+    await sleep(300);
+
+    const positioned = await client.eval<boolean>(`(() => {
+      const c = document.querySelector(${JSON.stringify(composer)});
+      const blocks = c && c.querySelectorAll('[data-block="true"]');
+      const last = blocks && blocks[blocks.length - 1];
+      const ce = last && last.closest('[contenteditable="true"]');
+      if (!ce) return false;
+      const walker = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+      let text = null, next;
+      while ((next = walker.nextNode())) text = next;
+      const range = document.createRange();
+      if (text) range.setStart(text, text.textContent.length);
+      else range.selectNodeContents(last);
+      range.collapse(false);
+      const selection = window.getSelection();
+      selection.removeAllRanges(); selection.addRange(range);
+      if (document.activeElement !== ce) ce.focus();
+      return true;
+    })()`);
+    if (!positioned) continue;
+    await sleep(450); // wait for DraftJS async selectionchange sync
+    caretLocked = await client.eval<boolean>(`(() => {
+      const c = document.querySelector(${JSON.stringify(composer)});
+      const blocks = c && c.querySelectorAll('[data-block="true"]');
+      const last = blocks && blocks[blocks.length - 1];
+      const s = window.getSelection();
+      if (!last || !s || !s.anchorNode) return false;
+      return last.contains(s.anchorNode);
+    })()`).catch(() => false);
+  }
+  if (!caretLocked) throw new Error('chunk boundary: caret did not lock onto last block');
+
   await client.pressKey(13, 'Enter', 'Enter');
-  await sleep(300);
-  const after = await client.eval<number>(countExpr);
-  if (after !== before + 1) throw new Error(`chunk boundary: Enter did not open a new block (${before} → ${after})`);
+  await sleep(450);
+  const check = await client.eval<{ after: number; lastEmpty: boolean; firstNow: string }>(`(() => {
+    const c = document.querySelector(${JSON.stringify(composer)});
+    const blocks = c ? [...c.querySelectorAll('[data-block="true"]')] : [];
+    const last = blocks[blocks.length - 1];
+    const first = blocks[0];
+    return {
+      after: blocks.length,
+      lastEmpty: !!last && (last.innerText || '').trim() === '',
+      firstNow: (first?.innerText || '').trim().slice(0, 30),
+    };
+  })()`);
+  if (check.after !== before + 1) {
+    throw new Error(`chunk boundary: Enter did not open a new block (${before} → ${check.after})`);
+  }
+  if (!check.lastEmpty || (firstBefore && check.firstNow !== firstBefore)) {
+    throw new Error(
+      `chunk boundary: Enter opened block in wrong place (lastEmpty=${check.lastEmpty}, firstNow="${check.firstNow}")`,
+    );
+  }
 }
 
 async function pasteArticleHtml(
@@ -830,13 +880,15 @@ async function pasteArticleHtml(
 
     // 主路径: 页面内合成 paste 事件——已验证 DraftJS 完整转换 H1/H2/OL/UL/Q/
     // 加粗(内联 w=700),且不依赖 OS 窗口焦点(2026-11-04 SetForegroundWindow 败点)。
+    // 注意: 续块粘贴(i > 0)时光标已在 startFreshChunkBlock 锁定的文末空块里,
+    // 只有未聚焦时才调用 ce.focus(),防止重复 focus 把 DraftJS 光标重置回文首。
     const disp = await client.send<{ result: { value?: unknown } }>('Runtime.evaluate', {
       expression: `(async () => {
         try {
           const c = document.querySelector(${JSON.stringify(selectors.composer)});
           const ce = c && (c.querySelector('[contenteditable="true"]') || c);
           if (!ce) return 'NO-EDITOR';
-          ce.focus();
+          if (document.activeElement !== ce) ce.focus();
           const dt = new DataTransfer();
           dt.setData('text/html', ${JSON.stringify(html)});
           const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
@@ -1559,20 +1611,25 @@ async function insertCodeBlocks(
       cardInserted = true;
       }
 
-      // Step 4: clear ONLY the exact leftover token. A broad
-      // selectNodeContents + OS DELETE can use DraftJS's stale internal
-      // selection after the dialog closes and erase every block below it.
+      // Step 4: clear ONLY the exact leftover token. Prefer CDP Delete first
+      // (no OS foreground lock); fall back to OS delete only if token survives.
       const tokenSelected = await selectTokenVerified(client, cb.token, selectors, 6);
       if (tokenSelected) {
-        await client.bringToFront();
-        await sleep(250);
-        try {
-          await deleteSelection(1, profileMarker);
-        } catch (e) {
-          console.warn(`  ! OS delete focus failed; falling back to CDP Delete: ${(e as Error).message.split('\n')[0]}`);
-          await client.pressKey(46, 'Delete', 'Delete');
+        await client.pressKey(46, 'Delete', 'Delete');
+        await sleep(600);
+        const stillHas = await client.eval<boolean>(
+          `(document.querySelector(${JSON.stringify(selectors.composer)})?.innerText || '').includes(${JSON.stringify(cb.token)})`,
+        ).catch(() => false);
+        if (stillHas && (await selectTokenVerified(client, cb.token, selectors, 3))) {
+          await client.bringToFront();
+          await sleep(250);
+          try {
+            await deleteSelection(1, profileMarker);
+          } catch (e) {
+            console.warn(`  ! OS delete fallback failed: ${(e as Error).message.split('\n')[0]}`);
+          }
+          await sleep(800);
         }
-        await sleep(1200);
       } else {
         console.warn(`  ! exact code token selection failed; leaving token in place to protect following content`);
       }
@@ -1588,16 +1645,9 @@ async function insertCodeBlocks(
           return 'CARET'; })()`,
       );
       if (caret === 'CARET') {
-        await sleep(400);
-        await client.bringToFront();
-        await sleep(250);
-        try {
-          await sendKeys('{BS}', profileMarker);
-        } catch (e) {
-          console.warn(`  ! OS backspace focus failed; falling back to CDP Backspace: ${(e as Error).message.split('\n')[0]}`);
-          await client.pressKey(8, 'Backspace', 'Backspace');
-        }
-        await sleep(1300);
+        await sleep(300);
+        await client.pressKey(8, 'Backspace', 'Backspace');
+        await sleep(700);
       }
 
       // Step 4.5: a single Backspace may only unstyle the emptied token block
@@ -1625,16 +1675,9 @@ async function insertCodeBlocks(
         );
         if (emptyAbove !== 'EMPTY') break;
         console.log(`  · stray blank line above code card ${sourceIndex + 1}, removing (round ${r + 1})`);
-        await sleep(400);
-        await client.bringToFront();
-        await sleep(250);
-        try {
-          await sendKeys('{BS}', profileMarker);
-        } catch (e) {
-          console.warn(`  ! OS cleanup backspace failed; falling back to CDP Backspace: ${(e as Error).message.split('\n')[0]}`);
-          await client.pressKey(8, 'Backspace', 'Backspace');
-        }
-        await sleep(900);
+        await sleep(350);
+        await client.pressKey(8, 'Backspace', 'Backspace');
+        await sleep(700);
       }
 
       // Verify: token gone from composer AND a code card (编辑块 button)
@@ -1844,11 +1887,109 @@ async function insertHrBlocks(
 
 /**
  * Phase 2: replace each placeholder token with its image, from bottom to top.
- * For each token: highlight it via the Selection API (the browser then PASTES
- * OVER the current selection), load the image on the clipboard, and send a real
- * Ctrl+V. The image lands exactly where the token was. This is the empirically
- * most reliable method (verified run: 3-4/4 images at correct positions).
+ * Primary path: real CDP click on the token block (so DraftJS syncs internal
+ * EditorState selection) → select exact token → CDP Delete → synthetic
+ * ClipboardEvent('paste') carrying a File in DataTransfer (immune to Windows
+ * SetForegroundWindow locks). Falls back to OS clipboard paste if needed.
  */
+async function clickTokenBlock(client: CdpClient, token: string, selectors: Selectors): Promise<boolean> {
+  const rect = await client.eval<{ ok: boolean; x: number; y: number }>(`(() => {
+    const c = document.querySelector(${JSON.stringify(selectors.composer)});
+    if (!c) return { ok: false, x: 0, y: 0 };
+    const b = [...c.querySelectorAll('[data-block="true"]')].find(x => (x.innerText || '').includes(${JSON.stringify(token)}));
+    if (!b) return { ok: false, x: 0, y: 0 };
+    b.scrollIntoView({ block: 'center' });
+    const r = b.getBoundingClientRect();
+    return { ok: true, x: r.x + Math.min(40, Math.max(6, r.width / 2)), y: r.y + Math.max(4, r.height / 2) };
+  })()`);
+  if (!rect?.ok) return false;
+  await sleep(150);
+  await client.clickAt(rect.x, rect.y);
+  await sleep(300);
+  return true;
+}
+
+/** Detect real image MIME type from file magic bytes (extensions in Obsidian/temp can lie). */
+export function detectImageMime(buf: Uint8Array, fallbackPath: string): string {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) return 'image/webp';
+  return /\.jpe?g$/i.test(fallbackPath)
+    ? 'image/jpeg'
+    : /\.webp$/i.test(fallbackPath)
+      ? 'image/webp'
+      : /\.gif$/i.test(fallbackPath)
+        ? 'image/gif'
+        : 'image/png';
+}
+
+async function syntheticPasteImageFile(
+  client: CdpClient,
+  imagePath: string,
+  selectors: Selectors,
+): Promise<boolean> {
+  const raw = fs.readFileSync(imagePath);
+  const mime = detectImageMime(raw, imagePath);
+  const b64 = raw.toString('base64');
+  const fileName = path.basename(imagePath);
+  return client.eval<boolean>(`(() => {
+    const c = document.querySelector(${JSON.stringify(selectors.composer)});
+    if (!c) return false;
+    const ce = c.querySelector(${JSON.stringify(selectors.contentEditable)}) || c;
+    const bin = Uint8Array.from(atob(${JSON.stringify(b64)}), (v) => v.charCodeAt(0));
+    const file = new File([bin], ${JSON.stringify(fileName)}, { type: ${JSON.stringify(mime)} });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    ce.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`).catch(() => false);
+}
+
+/** Count uploaded/settled image blocks (has <img> with naturalWidth>0 + 编辑/Edit button, no active progressbar). */
+function readyImagesExpr(composer: string): string {
+  return `(() => {
+    const c = document.querySelector(${JSON.stringify(composer)});
+    if (!c) return { total: 0, ready: 0, uploading: 0 };
+    const blocks = [...c.querySelectorAll('[data-block="true"]')].filter((b) => b.querySelector('img'));
+    const ready = blocks.filter((b) => {
+      const img = b.querySelector('img');
+      const hasEdit = [...b.querySelectorAll('button')].some((btn) =>
+        /编辑|Edit/i.test((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '')),
+      );
+      return !!img && img.complete && img.naturalWidth > 0 && hasEdit;
+    }).length;
+    const uploading = c.querySelectorAll('[role="progressbar"]').length;
+    return { total: blocks.length, ready, uploading };
+  })()`;
+}
+
+async function clickBlockByIndex(
+  client: CdpClient,
+  blockIdx: number,
+  selectors: Selectors,
+): Promise<boolean> {
+  const rect = await client.eval<{ ok: boolean; x: number; y: number }>(`(() => {
+    const c = document.querySelector(${JSON.stringify(selectors.composer)});
+    const blocks = c ? [...c.querySelectorAll('[data-block="true"]')] : [];
+    const b = blocks[${blockIdx}];
+    if (!b) return { ok: false, x: 0, y: 0 };
+    b.scrollIntoView({ block: 'center' });
+    const r = b.getBoundingClientRect();
+    return { ok: true, x: r.x + Math.min(40, Math.max(6, r.width / 2)), y: r.y + Math.max(4, r.height / 2) };
+  })()`);
+  if (!rect?.ok) return false;
+  await sleep(150);
+  await client.clickAt(rect.x, rect.y);
+  await sleep(300);
+  return true;
+}
+
 async function insertImages(
   client: CdpClient,
   imageBlocks: Block[],
@@ -1866,76 +2007,121 @@ async function insertImages(
     const sourceIndex = imageBlocks.length - 1 - step;
     const im = imageBlocks[sourceIndex] as Extract<Block, { kind: 'image' }>;
     await ensureDraftId(client, draftId);
-    const before = await countImgs(client, selectors);
+    const beforeState = await client.eval<{ total: number; ready: number; uploading: number }>(
+      readyImagesExpr(selectors.composer),
+    );
+    const before = beforeState.total;
     console.log(`- token[${sourceIndex + 1}/${imageBlocks.length}] ${im.token} ← ${path.basename(im.path)}`);
 
-    // Highlight the token text AND verify the DOM selection holds it. A paste
-    // (or its {DELETE}) at a stale DraftJS internal selection is what corrupts
-    // neighbouring paragraphs — never paste unverified.
+    // Remember the token block index before deletion so if X's async upload
+    // drops the image and leaves an empty block, we can re-paste in-place.
+    const tokenBlockIdx = await client.eval<number>(`(() => {
+      const c = document.querySelector(${JSON.stringify(selectors.composer)});
+      const blocks = c ? [...c.querySelectorAll('[data-block="true"]')] : [];
+      return blocks.findIndex((x) => (x.innerText || '').includes(${JSON.stringify(im.token)}));
+    })()`);
+
+    // Real click into the token block first so DraftJS syncs its internal selection,
+    // then select exact token text and confirm DOM selection holds it.
+    await clickTokenBlock(client, im.token, selectors);
     const pos = await selectTokenVerified(client, im.token, selectors);
     if (!pos) {
       console.warn(`  ! token could not be verifiably selected — SKIPPING paste to avoid corruption`);
       continue;
     }
 
-    // First image needs a cold-start focus priming; subsequent ones stay warm.
-    await client.bringToFront();
-    await sleep(step === 0 ? 600 : 250);
-    // One atomic OS call: activate → {DELETE} removes the highlighted token →
-    // load image → Ctrl+V pastes it into the same spot. deleteFirst=true so the
-    // token is gone and the image replaces it, in one process (no focus gap, no
-    // leftover placeholder text — which a separate cleanup step failed to remove).
-    await pasteImage(im.path, profileMarker, true);
-
-    const grew = `document.querySelectorAll(${JSON.stringify(selectors.composerImages)}).length > ${before}`;
     const tokenRemaining = async (): Promise<number> =>
       client.eval<number>(
         `(document.querySelector(${JSON.stringify(selectors.composer)})?.textContent||'').split(${JSON.stringify(im.token)}).length - 1`,
       );
-    const verify = async () => {
-      if (!(await client.waitFor(grew, 15_000, 250))) return false;
-      return (await tokenRemaining()) === 0;
+
+    // Wait for upload to genuinely finish (img rendered + 编辑/Edit button + no
+    // progressbar) AND remain present after a settle pause so X cannot silently
+    // roll back an in-flight upload when we click the next token.
+    const waitSettled = async (): Promise<boolean> => {
+      const appeared = await client.waitFor(
+        `(() => { const s = ${readyImagesExpr(selectors.composer)}; return s.total > ${before} && s.ready > ${before} && s.uploading === 0; })()`,
+        25_000,
+        350,
+      );
+      if (!appeared) return false;
+      await sleep(1800);
+      const recheck = await client.eval<{ total: number; ready: number; uploading: number }>(
+        readyImagesExpr(selectors.composer),
+      );
+      return recheck.total > before && recheck.ready > before && recheck.uploading === 0;
     };
-    if (await verify()) {
-      ok++;
-      console.log(`  ✓ image replaced token (${before} → ${await countImgs(client, selectors)})`);
-    } else {
-      const after = await countImgs(client, selectors);
-      const remaining = await tokenRemaining();
-      if (after > before && remaining > 0) {
-        // The image pasted but the token survived (the OS DELETE missed).
-        // Delete the token ONLY — re-pasting would duplicate the image.
-        console.warn(`  ! image pasted but token leftover — deleting token only`);
-        if (await selectTokenVerified(client, im.token, selectors)) {
-          await client.bringToFront();
-          await sleep(250);
-          await deleteSelection(2, profileMarker);
-          await sleep(400);
-          if ((await tokenRemaining()) === 0) {
-            ok++;
-            console.log(`  ✓ token removed after paste (image kept)`);
-          } else {
-            console.warn(`  ! token still leftover for ${path.basename(im.path)} — manual fix needed`);
-          }
-        } else {
-          console.warn(`  ! could not re-select token for ${path.basename(im.path)} — manual fix needed`);
-        }
+
+    let inserted = false;
+    for (let attempt = 0; attempt < 3 && !inserted; attempt++) {
+      if (attempt === 0) {
+        // Primary path: CDP Delete + synthetic ClipboardEvent('paste') with image File
+        // (works in background without Windows SetForegroundWindow lock).
+        await client.pressKey(46, 'Delete', 'Delete');
+        await sleep(350);
+        await syntheticPasteImageFile(client, im.path, selectors);
       } else {
-        // No image grew — safe to retry the full paste-replace once.
-        console.warn(`  ! retrying (image missing)`);
+        console.warn(`  ! upload did not settle (attempt ${attempt}/3); retrying in-place…`);
+        await sleep(1500);
+        if ((await tokenRemaining()) > 0) {
+          await clickTokenBlock(client, im.token, selectors);
+          if (await selectTokenVerified(client, im.token, selectors)) {
+            await client.pressKey(46, 'Delete', 'Delete');
+            await sleep(350);
+          }
+        } else if (tokenBlockIdx >= 0) {
+          // Token was already deleted and X dropped the failed upload leaving an empty block.
+          await clickBlockByIndex(client, tokenBlockIdx, selectors);
+        }
+        await syntheticPasteImageFile(client, im.path, selectors);
+      }
+
+      if (await waitSettled()) {
+        if ((await tokenRemaining()) > 0) {
+          console.warn(`  ! image settled but token leftover — deleting token only`);
+          await clickTokenBlock(client, im.token, selectors);
+          if (await selectTokenVerified(client, im.token, selectors)) {
+            await client.pressKey(46, 'Delete', 'Delete');
+            await sleep(400);
+          }
+        }
+        if ((await tokenRemaining()) === 0) {
+          inserted = true;
+          ok++;
+          console.log(`  ✓ image settled (${before} → ${await countImgs(client, selectors)})`);
+        }
+      }
+    }
+
+    if (!inserted) {
+      // Last-resort fallback: OS clipboard paste once.
+      console.warn(`  ! synthetic paste unsettled after 3 tries; trying OS clipboard fallback`);
+      if ((await tokenRemaining()) > 0) {
+        await clickTokenBlock(client, im.token, selectors);
         if (await selectTokenVerified(client, im.token, selectors)) {
           await client.bringToFront();
           await sleep(300);
-          await pasteImage(im.path, profileMarker, true);
-          if (await verify()) {
-            ok++;
-            console.log(`  ✓ image replaced token on retry`);
-          } else {
-            console.warn(`  ! gave up on ${path.basename(im.path)}`);
+          try {
+            await pasteImage(im.path, profileMarker, true);
+          } catch (e) {
+            console.warn(`  ! OS paste fallback failed: ${(e as Error).message.split('\n')[0]}`);
           }
-        } else {
-          console.warn(`  ! gave up on ${path.basename(im.path)} (token unselectable)`);
         }
+      } else if (tokenBlockIdx >= 0) {
+        await clickBlockByIndex(client, tokenBlockIdx, selectors);
+        await client.bringToFront();
+        await sleep(300);
+        try {
+          await pasteImage(im.path, profileMarker, false);
+        } catch (e) {
+          console.warn(`  ! OS paste fallback failed: ${(e as Error).message.split('\n')[0]}`);
+        }
+      }
+      if ((await waitSettled()) && (await tokenRemaining()) === 0) {
+        ok++;
+        console.log(`  ✓ image settled on OS fallback (${before} → ${await countImgs(client, selectors)})`);
+      } else {
+        console.warn(`  ! gave up on ${path.basename(im.path)}`);
       }
     }
   }

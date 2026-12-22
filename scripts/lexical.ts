@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sleep, type CdpClient } from './cdp';
 import type { Block, ParsedArticle } from './markdown';
-import { blocksToHtml } from './publish';
+import { blocksToHtml, detectImageMime } from './publish';
 
 export const LEXICAL_BODY = '[data-article-part="body"][data-lexical-editor="true"]';
 const esc = (s: string) =>
@@ -198,14 +198,9 @@ export async function assembleLexical(
       if (!selected) throw new Error(`Lexical image token not found: ${b.token}`);
       await sleep(250);
       // File paste uses Lexical's normal media uploader and selected insertion position.
-      const mime = /\.jpe?g$/i.test(b.path)
-        ? 'image/jpeg'
-        : /\.webp$/i.test(b.path)
-          ? 'image/webp'
-          : /\.gif$/i.test(b.path)
-            ? 'image/gif'
-            : 'image/png';
-      const data = fs.readFileSync(b.path).toString('base64');
+      const raw = fs.readFileSync(b.path);
+      const mime = detectImageMime(raw, b.path);
+      const data = raw.toString('base64');
       const before = await client.eval<number>(
         `document.querySelector('${LEXICAL_BODY}').querySelectorAll('img').length`,
       );
